@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Mobile Physics Arsenal</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;touch-action:none;user-select:none;font:14px sans-serif;color:#fff}
+canvas{display:block}
+button{position:fixed;min-width:64px;height:52px;border:0;border-radius:14px;background:#0008;color:#fff;touch-action:none}
+#hud{position:fixed;top:8px;width:100%;text-align:center;text-shadow:0 0 4px #000;pointer-events:none}
+#aim{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);font-size:24px;pointer-events:none}
+#bar{position:fixed;top:34px;left:8px;right:8px;display:flex;justify-content:center;gap:6px}
+#bar button{position:static;height:40px}
+</style></head><body>
+<div id="hud"></div><div id="aim">+</div><div id="bar"></div>
+<button id="fire" style="right:20px;bottom:70px;width:90px;height:90px">Огонь</button>
+<button id="nade" style="right:125px;bottom:30px">Граната</button>
+<button id="gun" style="right:20px;bottom:175px">Оружие</button>
+<script>
+const tg = window.Telegram && Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); if (tg.disableVerticalSwipes) tg.disableVerticalSwipes(); }
+const V = THREE.Vector3, scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(70, 1, .1, 100);
+const ren = new THREE.WebGLRenderer({antialias: false});
+ren.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+document.body.prepend(ren.domElement);
+scene.background = new THREE.Color(0x8fb7d6);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1));
+const geo = new THREE.BoxGeometry(1, 1, 1), mats = {};
+const mat = c => mats[c] || (mats[c] = new THREE.MeshLambertMaterial({color: c}));
+function box(c, sx, sy, sz, x, y, z, parent = scene) {
+  const m = new THREE.Mesh(geo, mat(c));
+  m.scale.set(sx, sy, sz); m.position.set(x, y, z); parent.add(m); return m;
+}
+box(0x777777, 40, 1, 40, 0, -.5, 0);
+for (const s of [-20, 20]) { box(0x555555, 40, 3, 1, 0, 1.5, s); box(0x555555, 1, 3, 40, s, 1.5, 0); }
+
+let objs = [], shots = [], parts = [], hp = 100, gun = 0, next = 0, firing = false, yaw = 0, pitch = 0;
+const guns = [ // название, урон, задержка, дробь, разброс, авто
+  ["Пистолет", 30, .3, 1, .005], ["SMG", 14, .08, 1, .04, 1], ["Винтовка", 25, .12, 1, .015, 1],
+  ["Дробовик", 14, .8, 8, .08], ["Снайперка", 120, 1.2, 1, 0], ["Ракетница", 0, 1.2, 0, 0]];
+cam.position.set(0, 1.7, 10);
+
+let audio;
+function sound(len, vol) {
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  const b = audio.createBuffer(1, audio.sampleRate * len, audio.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length) ** 2 * vol;
+  const s = audio.createBufferSource(); s.buffer = b; s.connect(audio.destination); s.start();
+}
+function spark(p, c, n) {
+  for (let i = 0; i < n; i++) {
+    if (parts.length > 150) scene.remove(parts.shift().m);
+    parts.push({m: box(c, .08, .08, .08, p.x, p.y, p.z), t: .5,
+      v: new V(Math.random() - .5, Math.random(), Math.random() - .5).multiplyScalar(6)});
+  }
+}
+function spawn(type, x, z) {
+  if (objs.length >= 30) remove(objs[0]);
+  const g = new THREE.Group(); g.position.set(x, 0, z); scene.add(g);
+  const o = {type, g, v: new V(), hp: {box: 60, barrel: 30, dummy: 100, npc: 100}[type], cool: 0};
+  if (type == "box") box(0x9a6a35, 1, 1, 1, 0, .5, 0, g);
+  else if (type == "barrel") box(0xcc2222, .8, 1.2, .8, 0, .6, 0, g);
+  else {
+    const c = type == "npc" ? 0x7a3db8 : 0xf0a030;
+    box(c, .6, .8, .3, 0, 1.1, 0, g); box(c, .35, .35, .35, 0, 1.7, 0, g).userData.head = true;
+    box(c, .2, .7, .2, -.18, .35, 0, g); box(c, .2, .7, .2, .18, .35, 0, g);
+  }
+  g.children.forEach(m => m.userData.o = o);
+  objs.push(o);
+}
+function remove(o) { scene.remove(o.g); objs = objs.filter(x => x != o); }
+function damage(o, d) {
+  if (o.dead || (o.hp -= d) > 0) return;
+  o.dead = true;
+  if (o.type == "box") { spark(o.g.position, 0x9a6a35, 16); remove(o); }
+  else if (o.type == "barrel") { const p = o.g.position.clone(); remove(o); boom(p); }
+  else { o.g.rotation.x = -Math.PI / 2; o.g.position.y = .2; setTimeout(() => remove(o), 8000); }
+}
+function boom(p) {
+  spark(p, 0xff8800, 40); sound(.6, .7);
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred("heavy");
+  for (const o of [...objs]) {
+    const d = o.g.position.distanceTo(p);
+    if (d > 5) continue;
+    o.v.add(o.g.position.clone().sub(p).setY(0).normalize().multiplyScalar(12 - d * 2)); o.v.y += 5;
+    damage(o, 120 - d * 15);
+  }
+  hp -= Math.max(0, 40 - cam.position.distanceTo(p) * 10);
+}
+const ray = new THREE.Raycaster();
+function launch(speed, grav, fuse) {
+  const dir = cam.getWorldDirection(new V()), p = cam.position.clone().add(dir);
+  shots.push({m: box(0x223322, .25, .25, .25, p.x, p.y, p.z), v: dir.multiplyScalar(speed), grav, t: fuse});
+}
+function shoot(now) {
+  const [, dmg, delay, pellets, spread, auto] = guns[gun];
+  if (now < next) return;
+  next = now + delay; if (!auto) firing = false;
+  sound(.15, .3);
+  if (!pellets) return launch(25, 0, 3);
+  for (let i = 0; i < pellets; i++) {
+    ray.setFromCamera({x: (Math.random() - .5) * spread * 2, y: (Math.random() - .5) * spread * 2}, cam);
+    const hit = ray.intersectObjects(scene.children, true).find(h => !parts.some(q => q.m == h.object));
+    if (!hit) continue;
+    const o = hit.object.userData.o;
+    spark(hit.point, o ? 0xffcc33 : 0x999999, 3);
+    if (o) { o.v.addScaledVector(ray.ray.direction, 1.5); damage(o, dmg * (hit.object.userData.head ? 2.5 : 1)); }
+  }
+}
+
+function reset() {
+  [...objs].forEach(remove); hp = 100; cam.position.set(0, 1.7, 10);
+  for (let i = 0; i < 4; i++) spawn("box", i * 1.5 - 3, 0);
+  spawn("barrel", 5, -2); spawn("dummy", -5, -2); spawn("npc", 0, -14);
+}
+for (const [name, type] of [["+Ящик", "box"], ["+Бочка", "barrel"], ["+Манекен", "dummy"], ["+NPC", "npc"], ["Сброс"]]) {
+  const b = document.createElement("button"); b.textContent = name; bar.append(b);
+  b.onclick = () => {
+    if (!type) return reset();
+    const d = cam.getWorldDirection(new V()).setY(0).normalize().multiplyScalar(5).add(cam.position);
+    spawn(type, Math.max(-19, Math.min(19, d.x)), Math.max(-19, Math.min(19, d.z)));
+  };
+}
+fire.onpointerdown = e => { firing = true; fire.setPointerCapture(e.pointerId); };
+fire.onpointerup = fire.onpointercancel = () => firing = false;
+nade.onpointerdown = () => launch(14, 14, 2);
+document.getElementById("gun").onpointerdown = () => gun = (gun + 1) % guns.length;
+
+const fingers = {}, keys = {}, cv = ren.domElement;
+cv.onpointerdown = e => { fingers[e.pointerId] = {move: e.clientX < innerWidth * .4, sx: e.clientX, sy: e.clientY, x: e.clientX, y: e.clientY}; cv.setPointerCapture(e.pointerId); };
+cv.onpointermove = e => {
+  const f = fingers[e.pointerId]; if (!f) return;
+  if (!f.move) { yaw -= (e.clientX - f.x) * .005; pitch = Math.max(-1.4, Math.min(1.4, pitch - (e.clientY - f.y) * .005)); }
+  f.x = e.clientX; f.y = e.clientY;
+};
+cv.onpointerup = cv.onpointercancel = e => delete fingers[e.pointerId];
+onkeydown = e => { keys[e.code] = 1; if (e.code == "Space") firing = true; };
+onkeyup = e => { keys[e.code] = 0; if (e.code == "Space") firing = false; };
+onresize = () => { ren.setSize(innerWidth, innerHeight); cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); };
+onresize(); reset();
+
+let last = 0;
+ren.setAnimationLoop(ms => {
+  const now = ms / 1000, dt = Math.min(.05, now - last); last = now;
+  let mx = (keys.KeyD || 0) - (keys.KeyA || 0), mz = (keys.KeyS || 0) - (keys.KeyW || 0);
+  for (const f of Object.values(fingers)) if (f.move) {
+    mx = Math.max(-1, Math.min(1, (f.x - f.sx) / 60)); mz = Math.max(-1, Math.min(1, (f.y - f.sy) / 60));
+  }
+  const s = Math.sin(yaw), c = Math.cos(yaw), p = cam.position;
+  p.x = Math.max(-19, Math.min(19, p.x + (mx * c + mz * s) * 5 * dt));
+  p.z = Math.max(-19, Math.min(19, p.z + (mz * c - mx * s) * 5 * dt));
+  cam.rotation.set(pitch, yaw, 0, "YXZ"); cam.updateMatrixWorld();
+  if (firing) shoot(now);
+  for (const o of objs) {
+    const q = o.g.position;
+    if (o.type == "npc" && !o.dead) {
+      const to = p.clone().sub(q).setY(0), d = to.length();
+      o.g.rotation.y = Math.atan2(to.x, to.z);
+      if (d > 1.3) q.addScaledVector(to.normalize(), 1.8 * dt);
+      else if (now > o.cool) { o.cool = now + 1; hp -= 10; }
+    }
+    o.v.y -= 14 * dt; q.addScaledVector(o.v, dt);
+    const floor = o.dead ? .2 : 0;
+    if (q.y < floor) { q.y = floor; o.v.y = 0; o.v.x *= .85; o.v.z *= .85; }
+    q.x = Math.max(-19, Math.min(19, q.x)); q.z = Math.max(-19, Math.min(19, q.z));
+    for (const b of objs) if (b != o) {
+      const d = q.clone().sub(b.g.position);
+      if (d.length() < .9 && d.length() > .001) q.addScaledVector(d.setY(0).normalize(), dt * 2);
+    }
+    o.g.updateMatrixWorld();
+  }
+  for (const r of [...shots]) {
+    r.v.y -= r.grav * dt; r.m.position.addScaledVector(r.v, dt); r.t -= dt;
+    const q = r.m.position;
+    if (r.grav && q.y < .15) { q.y = .15; r.v.multiplyScalar(.6); r.v.y *= -1; }
+    const contact = !r.grav && (q.y < 0 || Math.abs(q.x) > 19.5 || Math.abs(q.z) > 19.5 ||
+      objs.some(o => o.g.position.clone().setY(o.g.position.y + .8).distanceTo(q) < .9));
+    if (r.t <= 0 || contact) { scene.remove(r.m); shots.splice(shots.indexOf(r), 1); boom(q.clone()); }
+  }
+  for (const a of [...parts]) {
+    a.v.y -= 12 * dt; a.m.position.addScaledVector(a.v, dt);
+    if ((a.t -= dt) <= 0) { scene.remove(a.m); parts.splice(parts.indexOf(a), 1); }
+  }
+  if (hp <= 0) reset();
+  hud.textContent = `❤ ${Math.ceil(hp)}  |  ${guns[gun][0]}`;
+  ren.render(scene, cam);
+});
+</script></body></html>
